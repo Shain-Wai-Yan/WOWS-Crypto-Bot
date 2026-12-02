@@ -5,6 +5,7 @@ import os
 import queue
 import threading
 import time
+from uuid import uuid4
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlsplit
 
@@ -90,7 +91,7 @@ class TelemetryClient:
                   details: Optional[Dict[str, Any]] = None) -> None:
         level = level if level in ("info", "warning", "error") else "info"
         urgent = level in ("warning", "error") or event_type in self.CRITICAL_EVENTS
-        item = {"eventType": event_type, "level": level, "message": message[:500],
+        item = {"eventId": uuid4().hex, "eventType": event_type, "level": level, "message": message[:500],
                 "details": self._bounded_details(details)}
         try:
             (self._urgent_queue if urgent else self._event_queue).put_nowait(item)
