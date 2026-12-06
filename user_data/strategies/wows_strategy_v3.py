@@ -93,7 +93,7 @@ if _DIR not in sys.path:
 
 from outbox import OutboxManager
 from dispatcher import DispatcherWorker
-from reconciliation import ReconciliationClient
+from reconciliation import EntryReconciliation, ReconciliationClient
 from telemetry import TelemetryClient
 from guards import RiskGuards
 from process_metrics import sample_process_memory
@@ -167,7 +167,7 @@ class WowsStrategyV3(IStrategy):
             timeframe_minutes=240,
         )
 
-        self._reconciliation_passed = False
+        self._entry_reconciliation = EntryReconciliation()
 
     def is_live_or_dryrun(self) -> bool:
         if hasattr(self, "dp") and self.dp and hasattr(self.dp, "runmode"):
@@ -181,6 +181,10 @@ class WowsStrategyV3(IStrategy):
             return "live" in mode_str or "dry_run" in mode_str or "dryrun" in mode_str
         return False
 
+    def _check_entry_reconciliation(self):
+        local_trades = [{"pair": trade.pair, "amount": trade.amount} for trade in Trade.get_open_trades()]
+        return self.reconciliation.reconcile(local_trades)
+
     def bot_start(self, **kwargs) -> None:
         if not self.is_live_or_dryrun():
             return
@@ -189,43 +193,15 @@ class WowsStrategyV3(IStrategy):
         try:
             self.dispatcher.start()
             self.telemetry.start()
-            self.dispatcher.process_pending_batch(limit=50)
-
-            local_trades = []
-            try:
-                open_trades = Trade.get_open_trades()
-                local_trades = [{"pair": t.pair, "amount": t.amount} for t in open_trades]
-            except Exception:
-                local_trades = []
-
-            report = self.reconciliation.reconcile(local_trades)
-            if getattr(report, "can_trade", False) or getattr(report, "in_sync", False):
-                self._reconciliation_passed = True
-                logger.info("Startup reconciliation successfully passed.")
-            else:
-                self._reconciliation_passed = False
-                reason = getattr(report, "discrepancy_reason", "Not in sync")
-                logger.warning(f"Startup reconciliation pending/failed: {reason}")
+            report = self._entry_reconciliation.refresh(self._check_entry_reconciliation)
+            if report.can_trade is not True:
                 self.telemetry.log_event(
-                    "reconciliation_mismatch",
-                    "error",
-                    f"Startup reconciliation failed: {reason}",
+                    "reconciliation_mismatch", "error",
+                    f"Startup reconciliation blocked entries: {report.discrepancy_reason or report.status}",
                 )
-
-            status_str = "running" if self._reconciliation_passed else "attention_required"
-            self.telemetry.update_state(
-                status=status_str,
-                active_pairs=self.dp.current_whitelist() if hasattr(self, "dp") and self.dp else [],
-                open_trades_count=len(local_trades),
-                current_exposure=float(getattr(report, "current_exposure", 0.0) or 0.0),
-                guard_state={
-                    "realizedToday": self.guards.realized_today,
-                    "consecutiveLosses": self.guards.consecutive_losses,
-                },
-            )
-        except Exception as e:
-            logger.error(f"Error during bot_start initialization: {e}")
-            self._reconciliation_passed = False
+        except Exception:
+            logger.exception("Error during bot_start initialization")
+            self._entry_reconciliation.invalidate()
 
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
         if not self.is_live_or_dryrun():
@@ -239,23 +215,18 @@ class WowsStrategyV3(IStrategy):
             except Exception:
                 logger.debug("Resource sample unavailable", exc_info=True)
 
+        report = self._entry_reconciliation.refresh(self._check_entry_reconciliation)
         try:
-            open_trades = []
-            try:
-                open_trades = Trade.get_open_trades()
-            except Exception:
-                open_trades = []
-            local_trades = [{"pair": t.pair, "amount": t.amount} for t in open_trades]
-
-            if not self._reconciliation_passed:
-                report = self.reconciliation.reconcile(local_trades)
-                if getattr(report, "can_trade", False) or getattr(report, "in_sync", False):
-                    self._reconciliation_passed = True
-                    logger.info("Periodic reconciliation check passed: trading unlocked.")
-
+            open_trades = Trade.get_open_trades()
             exposure = sum(float(getattr(t, "stake_amount", 0.0) or 0.0) for t in open_trades)
-            status_str = "running" if (self._reconciliation_passed and not self.guards.is_halted) else (
-                "halted" if self.guards.is_halted else "attention_required"
+        except Exception:
+            self._entry_reconciliation.invalidate()
+            self.telemetry.update_state("attention_required", [], 0, 0.0)
+            return
+
+        try:
+            status_str = "halted" if self.guards.is_halted else (
+                "running" if report.can_trade is True else "attention_required"
             )
             self.telemetry.update_state(
                 status=status_str,
@@ -406,9 +377,11 @@ class WowsStrategyV3(IStrategy):
         entry_tag: Optional[str],
         **kwargs
     ) -> bool:
-        if self.is_live_or_dryrun() and not self._reconciliation_passed:
-            logger.warning(f"Rejecting entry on {pair}: Startup reconciliation not passed.")
-            return False
+        if self.is_live_or_dryrun():
+            report = self._entry_reconciliation.refresh(self._check_entry_reconciliation)
+            if report.can_trade is not True:
+                logger.info("Rejecting entry on %s: %s", pair, report.discrepancy_reason or report.status)
+                return False
 
         current_equity = self._get_current_equity()
         if current_equity <= 0:
@@ -567,6 +540,7 @@ class WowsStrategyV3(IStrategy):
             self.guards.on_trade_closed(pair, float(profit_abs), timestamp_ms)
 
         if self.is_live_or_dryrun():
+            self._entry_reconciliation.invalidate()
             payload = {
                 "botId": self.bot_id,
                 "tradeId": trade.id,

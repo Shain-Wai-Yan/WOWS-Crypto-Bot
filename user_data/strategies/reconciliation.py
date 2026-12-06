@@ -1,7 +1,11 @@
 import os
 import logging
+import math
+import random
+import time
+from threading import Lock
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 import requests
 
 logger = logging.getLogger("WowsReconciliation")
@@ -25,6 +29,57 @@ class ReconciliationReport:
     quarantine_count: int
     wows_positions: List[PositionSummary]
     discrepancy_reason: Optional[str] = None
+
+def blocked_report(status: str, reason: str) -> ReconciliationReport:
+    return ReconciliationReport(False, False, status, 0.0, 0.0, 0.0, 0.0, 0, [], reason)
+
+
+class EntryReconciliation:
+    """Share a short-lived entry decision between the loop and entry callbacks."""
+
+    RETRY_DELAYS = (30, 60, 120, 300)
+    REFRESH_SECONDS = 60
+
+    def __init__(self, clock=time.monotonic, jitter=random.uniform):
+        self._clock = clock
+        self._jitter = jitter
+        self._lock = Lock()
+        self._report = blocked_report("unverified", "Reconciliation has not run")
+        self._next_check = float("-inf")
+        self._failures = 0
+
+    def invalidate(self) -> None:
+        with self._lock:
+            if self._report.can_trade is True:
+                self._next_check = float("-inf")
+            self._report = blocked_report("unverified", "Local positions need reconciliation")
+
+    def refresh(self, check: Callable[[], ReconciliationReport]) -> ReconciliationReport:
+        with self._lock:
+            if self._clock() < self._next_check:
+                return self._report
+
+            try:
+                report = check()
+            except Exception:
+                logger.exception("Could not verify reconciliation")
+                report = blocked_report("unverified", "Could not read or reconcile local positions")
+
+            if report.can_trade is True:
+                if self._report.can_trade is not True:
+                    logger.info("WOWS reconciliation passed: entries enabled.")
+                self._failures = 0
+                delay = self.REFRESH_SECONDS
+            else:
+                logger.warning("WOWS reconciliation blocked entries: %s", report.discrepancy_reason or report.status)
+                delay = self.RETRY_DELAYS[min(self._failures, len(self.RETRY_DELAYS) - 1)]
+                self._failures += 1
+                delay = self._jitter(delay * 0.9, delay)
+
+            self._report = report
+            self._next_check = self._clock() + delay
+            return report
+
 
 class ReconciliationClient:
     """
@@ -50,7 +105,7 @@ class ReconciliationClient:
         params = {"botId": self.bot_id}
 
         try:
-            resp = requests.get(url, headers=headers, params=params, timeout=5.0)
+            resp = requests.get(url, headers=headers, params=params, timeout=5.0, allow_redirects=False)
             if resp.status_code == 200:
                 return resp.json()
             logger.error(f"Reconciliation query failed with HTTP {resp.status_code}: {resp.text}")
@@ -65,47 +120,51 @@ class ReconciliationClient:
         Returns a ReconciliationReport with can_trade determination.
         """
         data = self.fetch_wows_state()
-        if not data:
-            return ReconciliationReport(
-                in_sync=False,
-                can_trade=False,
-                status="unreachable",
-                cash=0.0,
-                total_equity=0.0,
-                current_exposure=0.0,
-                max_exposure=0.0,
-                quarantine_count=0,
-                wows_positions=[],
-                discrepancy_reason="Could not reach WOWS reconciliation endpoint",
-            )
+        if data is None:
+            return blocked_report("unreachable", "Could not reach WOWS reconciliation endpoint")
 
-        status = data.get("status", "running")
-        account = data.get("account", {})
-        limits = data.get("limits", {})
-        quarantine_count = data.get("unresolvedQuarantineCount", 0)
+        try:
+            status = data["status"]
+            if status not in ("running", "paused", "attention_required"):
+                raise ValueError("invalid status")
+            account = data.get("account", {})
+            limits = data.get("limits", {})
+            quarantine_count = data["unresolvedQuarantineCount"]
+            if type(quarantine_count) is not int or quarantine_count < 0:
+                raise ValueError("invalid quarantine count")
 
-        cash = float(account.get("cash", 0.0))
-        total_equity = float(account.get("totalEquity", 0.0))
-        current_exposure = float(account.get("currentExposure", 0.0))
-        max_exposure = float(limits.get("maxAggregateExposure", 0.0))
+            cash = float(account.get("cash", 0.0))
+            total_equity = float(account.get("totalEquity", 0.0))
+            current_exposure = float(account.get("currentExposure", 0.0))
+            max_exposure = float(limits.get("maxAggregateExposure", 0.0))
 
-        raw_positions = data.get("positions", [])
-        wows_pos_map: Dict[str, PositionSummary] = {}
-        for p in raw_positions:
-            sym = p["symbol"]
-            wows_pos_map[sym] = PositionSummary(
-                symbol=sym,
-                quantity=float(p.get("quantity", 0.0)),
-                avg_cost=float(p.get("avgCostNative", 0.0)),
-                cost_basis_usd=float(p.get("costBasisUsd", 0.0)),
-            )
+            raw_positions = data["positions"]
+            if not isinstance(raw_positions, list):
+                raise ValueError("invalid positions")
+            wows_pos_map: Dict[str, PositionSummary] = {}
+            for position in raw_positions:
+                symbol = position["symbol"]
+                quantity = float(position["quantity"])
+                if not isinstance(symbol, str) or not symbol or symbol in wows_pos_map or not math.isfinite(quantity) or quantity <= 0:
+                    raise ValueError("invalid position")
+                wows_pos_map[symbol] = PositionSummary(
+                    symbol=symbol,
+                    quantity=quantity,
+                    avg_cost=float(position.get("avgCostNative", 0.0)),
+                    cost_basis_usd=float(position.get("costBasisUsd", 0.0)),
+                )
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return blocked_report("unverified", "WOWS reconciliation response was invalid")
 
         # Build local map: symbol (normalized) -> total open amount
         local_pos_map: Dict[str, float] = {}
         for t in local_open_trades:
             # Pair e.g. 'SOL/USDT' -> 'SOLUSDT'
             clean_sym = t["pair"].replace("/", "").replace("-", "").replace("_", "").upper()
-            local_pos_map[clean_sym] = local_pos_map.get(clean_sym, 0.0) + float(t.get("amount", 0.0))
+            amount = float(t["amount"])
+            if not clean_sym or not math.isfinite(amount) or amount < 0:
+                return blocked_report("unverified", "Local trade quantity or symbol was invalid")
+            local_pos_map[clean_sym] = local_pos_map.get(clean_sym, 0.0) + amount
 
         # Check 1: Quarantine operational gate
         if quarantine_count > 0 or status == "attention_required":

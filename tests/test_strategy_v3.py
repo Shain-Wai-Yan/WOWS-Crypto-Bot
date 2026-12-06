@@ -8,6 +8,8 @@ import pandas as pd
 import numpy as np
 import os
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Add strategy path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../user_data/strategies"))
@@ -26,6 +28,11 @@ class TestWowsStrategyV3(unittest.TestCase):
                 "enable_breakout": True,
             }
         }
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {"SQLITE_DB_PATH": os.path.join(temp.name, "outbox.db")})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.strategy = WowsStrategyV3(self.config)
 
     def test_strategy_configuration_attributes(self):
@@ -169,18 +176,39 @@ class TestWowsStrategyV3(unittest.TestCase):
         self.strategy.dispatcher = MagicMock()
         self.strategy.telemetry = MagicMock()
 
-        self.strategy.bot_start()
-        self.assertTrue(self.strategy._reconciliation_passed)
+        with patch("wows_strategy_v3.Trade.get_open_trades", return_value=[], create=True):
+            self.strategy.bot_start()
+            self.assertTrue(self.strategy._entry_reconciliation.refresh(self.strategy._check_entry_reconciliation).can_trade)
         mock_recon.reconcile.assert_called_once_with([])
+
+    def test_matching_positions_do_not_unlock_entries_while_paused(self):
+        from unittest.mock import MagicMock
+        from reconciliation import ReconciliationReport
+
+        self.strategy.config["runmode"] = "dry_run"
+        self.strategy.reconciliation = MagicMock()
+        self.strategy.reconciliation.reconcile.return_value = ReconciliationReport(
+            True, False, "paused", 3000, 3000, 0, 3000, 0, []
+        )
+        self.strategy.dispatcher = MagicMock()
+        self.strategy.telemetry = MagicMock()
+        now = datetime.now(timezone.utc)
+        with patch("wows_strategy_v3.Trade.get_open_trades", return_value=[], create=True):
+            self.strategy.bot_start()
+            self.assertFalse(self.strategy.confirm_trade_entry("SOL/USDT", "market", 1, 100, "gtc", now, None))
+        self.strategy.reconciliation.reconcile.assert_called_once_with([])
 
     def test_bot_loop_updates_telemetry_without_dispatching_an_extra_heartbeat(self):
         from unittest.mock import MagicMock
 
         self.strategy.config["runmode"] = "dry_run"
-        self.strategy._reconciliation_passed = True
         self.strategy.telemetry = MagicMock()
-        for _ in range(6):
-            self.strategy.bot_loop_start(datetime.now(timezone.utc))
+        self.strategy.reconciliation = MagicMock()
+        self.strategy.reconciliation.reconcile.return_value.can_trade = True
+        with patch("wows_strategy_v3.Trade.get_open_trades", return_value=[], create=True):
+            for _ in range(6):
+                self.strategy.bot_loop_start(datetime.now(timezone.utc))
+        self.strategy.reconciliation.reconcile.assert_called_once_with([])
         self.assertEqual(self.strategy.telemetry.update_state.call_count, 6)
         self.strategy.telemetry.send_heartbeat.assert_not_called()
 
