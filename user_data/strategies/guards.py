@@ -44,7 +44,10 @@ class RiskGuards:
             self.current_day_index = day_index
             self.realized_today = 0.0
             self.day_start_equity = current_equity
-            if self.is_halted and "Daily loss" in (self.halt_reason or ""):
+            reason = self.halt_reason or ""
+            if self.is_halted and ("Daily loss" in reason or "Consecutive loss" in reason):
+                if "Consecutive loss" in reason:
+                    self.consecutive_losses = 0
                 self.is_halted = False
                 self.halt_reason = None
 

@@ -20,7 +20,7 @@ class TestReconciliationClient(unittest.TestCase):
             "botId": "freqtrade-alpha-1",
             "status": "running",
             "account": {"cash": 50000.0, "totalEquity": 51500.0, "currentExposure": 1500.0},
-            "limits": {"maxAggregateExposure": 5000.0},
+            "limits": {"maxAggregateExposure": 5000.0, "maxOrderNotional": 750.0},
             "positions": [
                 {"symbol": "SOLUSDT", "quantity": 10.0, "avgCostNative": 150.0, "costBasisUsd": 1500.0}
             ],
@@ -33,6 +33,7 @@ class TestReconciliationClient(unittest.TestCase):
         self.assertTrue(report.in_sync)
         self.assertTrue(report.can_trade)
         self.assertEqual(report.status, "running")
+        self.assertEqual(report.max_order_notional, 750.0)
         self.assertIsNone(report.discrepancy_reason)
 
     @patch.object(ReconciliationClient, "fetch_wows_state")
@@ -94,26 +95,26 @@ class TestEntryReconciliation(unittest.TestCase):
     def test_healthy_decision_expires_and_failed_local_read_blocks(self):
         check = MagicMock(return_value=self.running)
         self.assertTrue(self.gate.refresh(check).can_trade)
-        self.now = 59
+        self.now = 899
         self.assertTrue(self.gate.refresh(check).can_trade)
         check.assert_called_once()
-        self.now = 60
+        self.now = 900
         check.side_effect = RuntimeError("unavailable local trades")
         self.assertFalse(self.gate.refresh(check).can_trade)
 
     def test_backoff_caps_and_resets_after_success(self):
         blocked = MagicMock(return_value=blocked_report("paused", "entries paused"))
-        for index, (start, end) in enumerate([(0, 30), (30, 90), (90, 210), (210, 510), (510, 810)], 1):
+        for index, (start, end) in enumerate([(0, 60), (60, 240), (240, 540), (540, 1440), (1440, 2340)], 1):
             self.now = start
             self.assertFalse(self.gate.refresh(blocked).can_trade)
             self.now = end - 1
             self.assertFalse(self.gate.refresh(blocked).can_trade)
             self.assertEqual(blocked.call_count, index)
-        self.now = 810
+        self.now = 2340
         self.assertTrue(self.gate.refresh(lambda: self.running).can_trade)
-        self.now = 870
+        self.now = 3240
         self.assertFalse(self.gate.refresh(blocked).can_trade)
-        self.now = 900
+        self.now = 3300
         self.assertTrue(self.gate.refresh(lambda: self.running).can_trade)
 
     def test_fill_invalidates_a_healthy_decision_immediately(self):

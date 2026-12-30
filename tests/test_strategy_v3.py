@@ -100,6 +100,41 @@ class TestWowsStrategyV3(unittest.TestCase):
         )
         self.assertEqual(stake, 0.0)
 
+    def test_tactical_sleeve_stake_respects_server_max_order_notional(self):
+        from unittest.mock import MagicMock
+        from reconciliation import ReconciliationReport
+
+        strat = WowsStrategyV3({"dry_run": True, "dry_run_wallet": 4000.0, "runmode": "dry_run"})
+        strat.config["runmode"] = "dry_run"
+        strat.reconciliation = MagicMock()
+        strat.reconciliation.reconcile.return_value = ReconciliationReport(
+            in_sync=True,
+            can_trade=True,
+            status="running",
+            cash=4000.0,
+            total_equity=4000.0,
+            current_exposure=0.0,
+            max_exposure=3000.0,
+            quarantine_count=0,
+            wows_positions=[],
+            max_order_notional=750.0,
+        )
+        with patch("wows_strategy_v3.Trade.get_open_trades", return_value=[], create=True):
+            strat._entry_reconciliation.refresh(strat._check_entry_reconciliation)
+            stake = strat.custom_stake_amount(
+                pair="SOL/USDT",
+                current_time=datetime.now(timezone.utc),
+                current_rate=150.0,
+                proposed_stake=100.0,
+                min_stake=10.0,
+                max_stake=4000.0,
+                leverage=1.0,
+                entry_tag="keltner_breakout",
+                side="long"
+            )
+        self.assertAlmostEqual(stake, 742.5, places=2)
+        self.assertLessEqual(stake, 750.0)
+
     def test_chandelier_custom_stoploss(self):
         class DummyTrade:
             open_rate = 100.0

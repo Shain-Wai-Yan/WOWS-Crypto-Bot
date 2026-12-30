@@ -29,6 +29,8 @@ class ReconciliationReport:
     quarantine_count: int
     wows_positions: List[PositionSummary]
     discrepancy_reason: Optional[str] = None
+    max_order_notional: float = 0.0
+
 
 def blocked_report(status: str, reason: str) -> ReconciliationReport:
     return ReconciliationReport(False, False, status, 0.0, 0.0, 0.0, 0.0, 0, [], reason)
@@ -37,8 +39,8 @@ def blocked_report(status: str, reason: str) -> ReconciliationReport:
 class EntryReconciliation:
     """Share a short-lived entry decision between the loop and entry callbacks."""
 
-    RETRY_DELAYS = (30, 60, 120, 300)
-    REFRESH_SECONDS = 60
+    RETRY_DELAYS = (60, 180, 300, 900)
+    REFRESH_SECONDS = 900
 
     def __init__(self, clock=time.monotonic, jitter=random.uniform):
         self._clock = clock
@@ -47,6 +49,10 @@ class EntryReconciliation:
         self._report = blocked_report("unverified", "Reconciliation has not run")
         self._next_check = float("-inf")
         self._failures = 0
+
+    def current_report(self) -> ReconciliationReport:
+        with self._lock:
+            return self._report
 
     def invalidate(self) -> None:
         with self._lock:
@@ -137,6 +143,8 @@ class ReconciliationClient:
             total_equity = float(account.get("totalEquity", 0.0))
             current_exposure = float(account.get("currentExposure", 0.0))
             max_exposure = float(limits.get("maxAggregateExposure", 0.0))
+            raw_order_cap = float(limits.get("maxOrderNotional", 0.0) or 0.0)
+            max_order_notional = raw_order_cap if math.isfinite(raw_order_cap) and raw_order_cap > 0 else 0.0
 
             raw_positions = data["positions"]
             if not isinstance(raw_positions, list):
@@ -181,6 +189,7 @@ class ReconciliationClient:
                 quarantine_count=quarantine_count,
                 wows_positions=list(wows_pos_map.values()),
                 discrepancy_reason=reason,
+                max_order_notional=max_order_notional,
             )
 
         # Check 2: Position set parity
@@ -203,6 +212,7 @@ class ReconciliationClient:
                     quarantine_count=quarantine_count,
                     wows_positions=list(wows_pos_map.values()),
                     discrepancy_reason=reason,
+                    max_order_notional=max_order_notional,
                 )
 
         # Positions match cleanly
@@ -218,6 +228,7 @@ class ReconciliationClient:
             quarantine_count=0,
             wows_positions=list(wows_pos_map.values()),
             discrepancy_reason=None,
+            max_order_notional=max_order_notional,
         )
 
     # Backward compatibility alias

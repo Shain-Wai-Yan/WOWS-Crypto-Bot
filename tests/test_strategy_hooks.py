@@ -42,6 +42,32 @@ class TestStrategyHooksAndGuards(unittest.TestCase):
         self.assertTrue(is_halt)
         self.assertIn("Consecutive loss streak", reason)
 
+    def test_risk_guards_consecutive_losses_recover_on_utc_day_rollover(self):
+        guards = RiskGuards(
+            max_daily_loss_pct=0.05,
+            max_consecutive_losses=3,
+            cooldown_bars=3,
+            timeframe_minutes=240,
+        )
+        day1_ms = 1791628800000  # 00:00 UTC
+        allowed, _, _ = guards.check_entry_allowed("BTC/USDT", day1_ms, 3000.0)
+        self.assertTrue(allowed)
+
+        for i in range(3):
+            guards.on_trade_closed("SOL/USDT", -10.0, day1_ms + i * 1000)
+
+        allowed, reason, is_halt = guards.check_entry_allowed("BTC/USDT", day1_ms + 60_000, 2970.0)
+        self.assertFalse(allowed)
+        self.assertTrue(is_halt)
+        self.assertIn("Consecutive loss streak", reason)
+
+        next_utc_day_ms = day1_ms + 25 * 3600 * 1000
+        allowed_next_day, reason_next_day, halt_next_day = guards.check_entry_allowed("BTC/USDT", next_utc_day_ms, 2970.0)
+        self.assertTrue(allowed_next_day)
+        self.assertIsNone(reason_next_day)
+        self.assertFalse(halt_next_day)
+        self.assertEqual(guards.consecutive_losses, 0)
+
     def test_order_filled_payload_extraction(self):
         # Mock documented Freqtrade Trade and Order objects
         trade = MagicMock()

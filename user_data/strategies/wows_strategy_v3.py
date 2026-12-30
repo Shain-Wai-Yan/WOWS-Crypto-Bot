@@ -510,6 +510,11 @@ class WowsStrategyV3(IStrategy):
                 pass
 
         calculated_stake = min(risk_based_stake, position_cap, available_balance)
+        if self.is_live_or_dryrun():
+            max_order_notional = self._entry_reconciliation.current_report().max_order_notional
+            if max_order_notional > 0:
+                # Leave 1% headroom so live execution ticks never exceed server maxOrderNotional.
+                calculated_stake = min(calculated_stake, max_order_notional * 0.99)
 
         if min_stake is not None and calculated_stake < min_stake:
             logger.warning(
